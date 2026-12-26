@@ -1,0 +1,327 @@
+name: Build APK
+on: [push, workflow_dispatch]
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - name: Write project files
+        run: |
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          EOF
+          cat > build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' apply false }
+          EOF
+          mkdir -p app
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' }
+          android {
+            namespace 'com.my.rgbkeyboard'
+            compileSdk 34
+            defaultConfig { applicationId 'com.my.rgbkeyboard'; minSdk 23; targetSdk 34; versionCode 1; versionName '1.0' }
+          }
+          EOF
+          mkdir -p app/src/main
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <application android:label="RGB Keyboard">
+              <activity android:name=".Settings" android:exported="true">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+              <service android:name=".Keyboard" android:exported="true" android:permission="android.permission.BIND_INPUT_METHOD">
+                <intent-filter><action android:name="android.view.InputMethod"/></intent-filter>
+                <meta-data android:name="android.view.im" android:resource="@xml/method"/>
+              </service>
+            </application>
+          </manifest>
+          EOF
+          mkdir -p app/src/main/res/xml
+          cat > app/src/main/res/xml/method.xml <<'EOF'
+          <input-method xmlns:android="http://schemas.android.com/apk/res/android"
+            android:settingsActivity="com.my.rgbkeyboard.Settings"/>
+          EOF
+          mkdir -p app/src/main/java/com/my/rgbkeyboard
+          cat > app/src/main/java/com/my/rgbkeyboard/Keyboard.java <<'EOF'
+          package com.my.rgbkeyboard;
+
+          import android.content.*;
+          import android.graphics.*;
+          import android.inputmethodservice.InputMethodService;
+          import android.os.*;
+          import android.view.*;
+          import android.view.inputmethod.EditorInfo;
+          import java.util.*;
+
+          public class Keyboard extends InputMethodService {
+            private Keys keys;
+
+            @Override public View onCreateInputView() {
+              keys = new Keys(this);
+              return keys;
+            }
+
+            @Override public void onStartInputView(EditorInfo info, boolean restarting) {
+              super.onStartInputView(info, restarting);
+              if (keys != null) keys.reload();
+            }
+
+            @Override public boolean onEvaluateFullscreenMode() { return false; }
+
+            static class Key {
+              String label; float weight; RectF box = new RectF();
+              Key(String l, float w) { label = l; weight = w; }
+            }
+
+            class Keys extends View {
+              final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+              final List<List<Key>> rows = new ArrayList<>();
+              final Handler handler = new Handler(Looper.getMainLooper());
+              final float d = getResources().getDisplayMetrics().density;
+              boolean shift, symbols;
+              String num, rgb;
+              int textColor, rowDp;
+              Key down;
+              final Runnable repeat = new Runnable() {
+                public void run() {
+                  sendDownUpKeyEvents(KeyEvent.KEYCODE_DEL);
+                  handler.postDelayed(this, 60);
+                }
+              };
+
+              Keys(Context c) { super(c); reload(); }
+
+              void reload() {
+                SharedPreferences s = getSharedPreferences("kb", MODE_PRIVATE);
+                num = s.getString("num", "top");
+                rgb = s.getString("rgb", "rainbow");
+                textColor = s.getInt("color", 0xFFFFE600);
+                rowDp = s.getInt("size", 50);
+                build();
+              }
+
+              void add(String spec) {
+                List<Key> row = new ArrayList<>();
+                for (String part : spec.split(" ")) {
+                  String[] a = part.split(":");
+                  row.add(new Key(a[0], a.length > 1 ? Float.parseFloat(a[1]) : 1));
+                }
+                rows.add(row);
+              }
+
+              void build() {
+                rows.clear();
+                if (num.equals("top")) add("1 2 3 4 5 6 7 8 9 0");
+                if (symbols) {
+                  add("@ # ₹ _ & - + ( ) /");
+                  add("* \" ' ; ! ? % = [ ]");
+                  add("⚙:1.5 < > { } | \\ ~ ⌫:1.5");
+                } else {
+                  add("q w e r t y u i o p");
+                  add("a s d f g h j k l");
+                  add("⇧:1.5 z x c v b n m ⌫:1.5");
+                }
+                add((symbols ? "ABC:1.5" : "?123:1.5") + " , ⚙ space:4 . ↵:1.5");
+                if (num.equals("side")) {
+                  String[] pad = {"1 2 3", "4 5 6", "7 8 9", "00 0 /"};
+                  for (int i = 0; i < rows.size(); i++) {
+                    rows.get(i).add(new Key("", 0.3f));
+                    for (String n : pad[i].split(" ")) rows.get(i).add(new Key(n, 1));
+                  }
+                }
+                requestLayout();
+                invalidate();
+              }
+
+              @Override protected void onMeasure(int w, int h) {
+                setMeasuredDimension(MeasureSpec.getSize(w), (int) (rows.size() * rowDp * d + 8 * d));
+              }
+
+              @Override protected void onDraw(Canvas c) {
+                c.drawColor(0xFF0B0A10);
+                long now = SystemClock.uptimeMillis();
+                float rowH = rowDp * d, y = 4 * d;
+                for (List<Key> row : rows) {
+                  float total = 0;
+                  for (Key k : row) total += k.weight;
+                  float x = 2 * d, unit = (getWidth() - 4 * d) / total;
+                  for (Key k : row) {
+                    float width = k.weight * unit;
+                    k.box.set(x + 2 * d, y + 3 * d, x + width - 2 * d, y + rowH - 3 * d);
+                    if (k.label.length() > 0) drawKey(c, k, x / getWidth(), now);
+                    x += width;
+                  }
+                  y += rowH;
+                }
+                if (rgb.equals("wave") || rgb.equals("breathe")) postInvalidateDelayed(40);
+              }
+
+              void drawKey(Canvas c, Key k, float pos, long now) {
+                p.setStyle(Paint.Style.FILL);
+                p.setColor(k == down ? 0xFF4A4860 : 0xFF1E1D29);
+                c.drawRoundRect(k.box, 8 * d, 8 * d, p);
+
+                float hue = pos * 300;
+                if (rgb.equals("wave")) hue = (hue + now / 10f) % 360;
+                if (rgb.equals("one") || rgb.equals("breathe")) hue = 185;
+                int border = Color.HSVToColor(new float[]{hue, 0.85f, 1f});
+                if (rgb.equals("off")) border = 0xFF3A3948;
+                p.setStyle(Paint.Style.STROKE);
+                p.setStrokeWidth(2 * d);
+                p.setColor(border);
+                if (rgb.equals("breathe")) p.setAlpha((int) (165 + 90 * Math.sin(now / 500.0)));
+                c.drawRoundRect(k.box, 8 * d, 8 * d, p);
+
+                String t = k.label.equals("space") ? "␣" : k.label;
+                if (shift && t.length() == 1) t = t.toUpperCase(Locale.ROOT);
+                p.setStyle(Paint.Style.FILL);
+                p.setColor(t.matches("[0-9]+") ? 0xFF00F0FF : textColor);
+                p.setTextAlign(Paint.Align.CENTER);
+                p.setFakeBoldText(true);
+                p.setTextSize(rowH() * (t.length() > 2 ? 0.26f : 0.4f));
+                c.drawText(t, k.box.centerX(), k.box.centerY() - (p.ascent() + p.descent()) / 2, p);
+              }
+
+              float rowH() { return rowDp * d; }
+
+              @Override public boolean onTouchEvent(MotionEvent e) {
+                int action = e.getActionMasked();
+                if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN) {
+                  int i = e.getActionIndex();
+                  handler.removeCallbacks(repeat);
+                  down = find(e.getX(i), e.getY(i));
+                  if (down != null) press(down.label);
+                } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                  handler.removeCallbacks(repeat);
+                  down = null;
+                }
+                invalidate();
+                return true;
+              }
+
+              Key find(float x, float y) {
+                for (List<Key> row : rows)
+                  for (Key k : row)
+                    if (k.label.length() > 0 && k.box.contains(x, y)) return k;
+                return null;
+              }
+
+              void press(String k) {
+                if (k.equals("⇧")) shift = !shift;
+                else if (k.equals("?123") || k.equals("ABC")) { symbols = !symbols; build(); }
+                else if (k.equals("⚙")) {
+                  startActivity(new Intent(Keyboard.this, Settings.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+                } else if (k.equals("⌫")) {
+                  sendDownUpKeyEvents(KeyEvent.KEYCODE_DEL);
+                  handler.postDelayed(repeat, 400);
+                } else if (k.equals("↵")) sendKeyChar('\n');
+                else if (getCurrentInputConnection() != null) {
+                  String out = k.equals("space") ? " " : k;
+                  if (shift) { out = out.toUpperCase(Locale.ROOT); shift = false; }
+                  getCurrentInputConnection().commitText(out, 1);
+                }
+              }
+            }
+          }
+          EOF
+          mkdir -p app/src/main/java/com/my/rgbkeyboard
+          cat > app/src/main/java/com/my/rgbkeyboard/Settings.java <<'EOF'
+          package com.my.rgbkeyboard;
+
+          import android.app.Activity;
+          import android.content.*;
+          import android.os.Bundle;
+          import android.view.View;
+          import android.view.inputmethod.InputMethodManager;
+          import android.widget.*;
+
+          public class Settings extends Activity {
+            private LinearLayout box;
+            private SharedPreferences prefs;
+
+            @Override protected void onCreate(Bundle state) {
+              super.onCreate(state);
+              prefs = getSharedPreferences("kb", MODE_PRIVATE);
+              box = new LinearLayout(this);
+              box.setOrientation(LinearLayout.VERTICAL);
+              box.setPadding(40, 40, 40, 40);
+
+              button("1. कीबोर्ड चालू करें", v -> startActivity(new Intent(android.provider.Settings.ACTION_INPUT_METHOD_SETTINGS)));
+              button("2. यह कीबोर्ड चुनें", v -> ((InputMethodManager) getSystemService(INPUT_METHOD_SERVICE)).showInputMethodPicker());
+
+              title("नंबर कहाँ");
+              text("num", "ऊपर लाइन", "top");
+              text("num", "साइड में", "side");
+              text("num", "बंद", "off");
+
+              title("अक्षरों का रंग");
+              number("color", "पीला", 0xFFFFE600);
+              number("color", "सफ़ेद", 0xFFFFFFFF);
+              number("color", "गुलाबी", 0xFFFF5CA8);
+              number("color", "हरा", 0xFF4DFF7A);
+
+              title("RGB लाइट");
+              text("rgb", "इंद्रधनुष", "rainbow");
+              text("rgb", "चलती लहर", "wave");
+              text("rgb", "साँस जैसी", "breathe");
+              text("rgb", "एक रंग", "one");
+              text("rgb", "बंद", "off");
+
+              title("साइज़");
+              number("size", "छोटा", 42);
+              number("size", "मीडियम", 50);
+              number("size", "बड़ा", 60);
+
+              title("यहाँ लिखकर देखें");
+              box.addView(new EditText(this));
+
+              ScrollView scroll = new ScrollView(this);
+              scroll.addView(box);
+              setContentView(scroll);
+            }
+
+            private void title(String s) {
+              TextView t = new TextView(this);
+              t.setText(s);
+              t.setTextSize(18);
+              t.setPadding(0, 32, 0, 8);
+              box.addView(t);
+            }
+
+            private void button(String label, View.OnClickListener action) {
+              Button b = new Button(this);
+              b.setText(label);
+              b.setOnClickListener(action);
+              box.addView(b);
+            }
+
+            private void text(String key, String label, String value) {
+              button(label, v -> { prefs.edit().putString(key, value).apply(); saved(label); });
+            }
+
+            private void number(String key, String label, int value) {
+              button(label, v -> { prefs.edit().putInt(key, value).apply(); saved(label); });
+            }
+
+            private void saved(String label) {
+              Toast.makeText(this, label + " सेव हो गया। कीबोर्ड दोबारा खोलें।", Toast.LENGTH_SHORT).show();
+            }
+          }
+          EOF
+      - name: Build
+        run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: RGB-Keyboard-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
