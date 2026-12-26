@@ -1,0 +1,469 @@
+name: Build APK
+on: [push, workflow_dispatch]
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - name: Write project files
+        run: |
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          EOF
+          cat > build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' apply false }
+          EOF
+          mkdir -p app
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' }
+          android {
+            namespace 'com.my.rgbkeyboard'
+            compileSdk 34
+            signingConfigs { debug { storeFile file('key.p12'); storePassword 'android'; keyAlias 'androiddebugkey'; keyPassword 'android' } }
+            defaultConfig { applicationId 'com.my.rgbkeyboard'; minSdk 23; targetSdk 34; versionCode 3; versionName '3.0' }
+          }
+          EOF
+          mkdir -p app/src/main
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <application android:label="RGB Keyboard" android:allowBackup="false">
+              <activity android:name=".Settings" android:exported="true">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+              <service android:name=".Keyboard" android:exported="true" android:permission="android.permission.BIND_INPUT_METHOD">
+                <intent-filter><action android:name="android.view.InputMethod"/></intent-filter>
+                <meta-data android:name="android.view.im" android:resource="@xml/method"/>
+              </service>
+            </application>
+          </manifest>
+          EOF
+          mkdir -p app/src/main/res/xml
+          cat > app/src/main/res/xml/method.xml <<'EOF'
+          <input-method xmlns:android="http://schemas.android.com/apk/res/android"
+            android:settingsActivity="com.my.rgbkeyboard.Settings"/>
+          EOF
+          mkdir -p app/src/main/java/com/my/rgbkeyboard
+          cat > app/src/main/java/com/my/rgbkeyboard/Keyboard.java <<'EOF'
+          package com.my.rgbkeyboard;
+
+          import android.content.*;
+          import android.graphics.*;
+          import android.inputmethodservice.InputMethodService;
+          import android.os.*;
+          import android.view.*;
+          import android.view.inputmethod.EditorInfo;
+          import android.view.inputmethod.InputConnection;
+          import android.text.InputType;
+          import java.util.*;
+
+          public class Keyboard extends InputMethodService {
+            private Keys keys;
+            private boolean secret;
+
+            static final String WORDS = "the to and you a is it in of that for me on my have are be this not so but with what can do we your all was at just know like good get if no go up out now how one will about time there see here when come they today tomorrow yesterday please thank thanks ok okay yes hello morning night love happy sorry call send message phone money payment office work home brother sister friend change challan chalo chahiye acha accha theek thik hai hain nahi haan kya kyu kyun kaise kaisa kab kahan kaun aap tum hum main mera meri tera teri apna kal aaj abhi baad pehle bhai yaar ji karo karna kar raha rahi rahe gaya gayi hoga hogi bahut thoda sab kuch koi lekin aur phir wala wali paisa ghar kaam "
+              + "namaste dhanyavad bilkul zaroor jaldi abhi";
+
+            private static boolean isWord(char c) {
+              int t = Character.getType(c);
+              return Character.isLetter(c) || t == Character.NON_SPACING_MARK || t == Character.COMBINING_SPACING_MARK;
+            }
+
+            private String currentWord() {
+              InputConnection ic = getCurrentInputConnection();
+              if (ic == null || secret) return "";
+              CharSequence before = ic.getTextBeforeCursor(30, 0);
+              if (before == null) return "";
+              int i = before.length();
+              while (i > 0 && isWord(before.charAt(i - 1))) i--;
+              return before.subSequence(i, before.length()).toString();
+            }
+
+            private void learn(String w) {
+              if (w.length() < 2 || secret) return;
+              String key = w.toLowerCase(Locale.ROOT);
+              count("words", key);
+              String prev = previousWord();
+              if (prev.length() > 0) count("pairs", prev + " " + key);
+            }
+
+            private void count(String file, String key) {
+              SharedPreferences s = getSharedPreferences(file, MODE_PRIVATE);
+              s.edit().putInt(key, s.getInt(key, 0) + 1).apply();
+            }
+
+            // the word before the one at the cursor, only if a single space separates them
+            private String previousWord() {
+              InputConnection ic = getCurrentInputConnection();
+              if (ic == null || secret) return "";
+              CharSequence before = ic.getTextBeforeCursor(60, 0);
+              if (before == null) return "";
+              String t = before.toString();
+              int end = t.length() - currentWord().length() - 1;
+              if (end < 0 || t.charAt(end) != ' ') return "";
+              int i = end;
+              while (i > 0 && isWord(t.charAt(i - 1))) i--;
+              return t.substring(i, end).toLowerCase(Locale.ROOT);
+            }
+
+            private List<String> suggest(String typed) {
+              List<String> out = new ArrayList<>();
+              String t = typed.toLowerCase(Locale.ROOT);
+              if (secret) return out;
+              if (t.length() == 0) {
+                String prev = previousWord();
+                if (prev.length() == 0) return out;
+                final Map<String, ?> pairs = getSharedPreferences("pairs", MODE_PRIVATE).getAll();
+                List<String> next = new ArrayList<>();
+                for (String k : pairs.keySet())
+                  if (k.startsWith(prev + " ") && (Integer) pairs.get(k) >= 2) next.add(k);
+                Collections.sort(next, (a, b) -> (Integer) pairs.get(b) - (Integer) pairs.get(a));
+                for (String k : next) if (out.size() < 3) out.add(k.substring(prev.length() + 1));
+                return out;
+              }
+              final Map<String, ?> mine = getSharedPreferences("words", MODE_PRIVATE).getAll();
+              List<String> own = new ArrayList<>();
+              for (String w : mine.keySet()) if (w.startsWith(t) && (Integer) mine.get(w) >= 2) own.add(w);
+              Collections.sort(own, (a, b) -> (Integer) mine.get(b) - (Integer) mine.get(a));
+              own.addAll(Arrays.asList(WORDS.split(" ")));
+              for (String w : own) {
+                if (out.size() == 3) break;
+                if (w.startsWith(t) && !w.equals(t) && !out.contains(w)) out.add(w);
+              }
+              return out;
+            }
+
+            @Override public void onUpdateSelection(int a, int b, int c, int d, int e, int f) {
+              super.onUpdateSelection(a, b, c, d, e, f);
+              if (keys != null) keys.refresh();
+            }
+
+            @Override public View onCreateInputView() {
+              keys = new Keys(this);
+              return keys;
+            }
+
+            @Override public void onStartInputView(EditorInfo info, boolean restarting) {
+              super.onStartInputView(info, restarting);
+              int cls = info.inputType & InputType.TYPE_MASK_CLASS;
+              int var = info.inputType & InputType.TYPE_MASK_VARIATION;
+              secret = (cls == InputType.TYPE_CLASS_TEXT && (var == InputType.TYPE_TEXT_VARIATION_PASSWORD
+                  || var == InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD || var == InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD))
+                  || (cls == InputType.TYPE_CLASS_NUMBER && var == InputType.TYPE_NUMBER_VARIATION_PASSWORD)
+                  || (info.imeOptions & 0x1000000) != 0; // app asks for no learning
+              if (keys != null) keys.reload();
+            }
+
+            @Override public boolean onEvaluateFullscreenMode() { return false; }
+
+            static class Key {
+              String label; float weight; RectF box = new RectF();
+              Key(String l, float w) { label = l; weight = w; }
+            }
+
+            class Keys extends View {
+              final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+              final List<List<Key>> rows = new ArrayList<>();
+              final Handler handler = new Handler(Looper.getMainLooper());
+              final float d = getResources().getDisplayMetrics().density;
+              boolean shift, caps, symbols, buzz;
+              List<String> hints = new ArrayList<>();
+              String num, rgb;
+              int textColor, rowDp;
+              Key down;
+              final Runnable repeat = new Runnable() {
+                public void run() {
+                  sendDownUpKeyEvents(KeyEvent.KEYCODE_DEL);
+                  handler.postDelayed(this, 60);
+                }
+              };
+
+              Keys(Context c) { super(c); reload(); }
+
+              void reload() {
+                SharedPreferences s = getSharedPreferences("kb", MODE_PRIVATE);
+                num = s.getString("num", "side");
+                rgb = s.getString("rgb", "rainbow");
+                textColor = s.getInt("color", 0xFFFFE600);
+                rowDp = s.getInt("size", 50);
+                buzz = s.getString("buzz", "on").equals("on");
+                hints = suggest(currentWord());
+                build();
+              }
+
+              void add(String spec) {
+                List<Key> row = new ArrayList<>();
+                for (String part : spec.split(" ")) {
+                  String[] a = part.split(":");
+                  row.add(new Key(a[0], a.length > 1 ? Float.parseFloat(a[1]) : 1));
+                }
+                rows.add(row);
+              }
+
+              void build() {
+                rows.clear();
+                if (num.equals("top")) add("1 2 3 4 5 6 7 8 9 0");
+                if (symbols) {
+                  add("@ # ₹ _ & - + ( ) /");
+                  add("* \" ' ; ! ? % = [ ]");
+                  add("⚙:1.5 < > { } | \\ ~ ⌫:1.5");
+                } else {
+                  add("q w e r t y u i o p");
+                  add("a s d f g h j k l");
+                  add("⇧:1.5 z x c v b n m ⌫:1.5");
+                }
+                add((symbols ? "ABC:1.5" : "?123:1.5") + " , ⚙ space:4 . ↵:1.5");
+                if (num.equals("side")) {
+                  String[] pad = {"1 2 3", "4 5 6", "7 8 9", "00 0 /"};
+                  for (int i = 0; i < rows.size(); i++) {
+                    rows.get(i).add(new Key("", 0.3f));
+                    for (String n : pad[i].split(" ")) rows.get(i).add(new Key(n, 1));
+                  }
+                }
+                requestLayout();
+                invalidate();
+              }
+
+              @Override protected void onMeasure(int w, int h) {
+                setMeasuredDimension(MeasureSpec.getSize(w), (int) (rows.size() * rowDp * d + 48 * d));
+                // 40dp suggestion strip + padding
+              }
+
+              @Override protected void onDraw(Canvas c) {
+                c.drawColor(0xFF0B0A10);
+                long now = SystemClock.uptimeMillis();
+                p.setStyle(Paint.Style.FILL);
+                p.setColor(0xFF00F0FF);
+                p.setTextAlign(Paint.Align.CENTER);
+                p.setFakeBoldText(true);
+                p.setTextSize(18 * d);
+                for (int i = 0; i < hints.size(); i++)
+                  c.drawText(hints.get(i), getWidth() * (2 * i + 1) / 6f, 28 * d, p);
+                float rowH = rowDp * d, y = 44 * d;
+                for (List<Key> row : rows) {
+                  float total = 0;
+                  for (Key k : row) total += k.weight;
+                  float x = 2 * d, unit = (getWidth() - 4 * d) / total;
+                  for (Key k : row) {
+                    float width = k.weight * unit;
+                    k.box.set(x + 2 * d, y + 3 * d, x + width - 2 * d, y + rowH - 3 * d);
+                    if (k.label.length() > 0) drawKey(c, k, x / getWidth(), now);
+                    x += width;
+                  }
+                  y += rowH;
+                }
+                if (rgb.equals("wave") || rgb.equals("breathe")) postInvalidateDelayed(40);
+              }
+
+              void drawKey(Canvas c, Key k, float pos, long now) {
+                p.setStyle(Paint.Style.FILL);
+                p.setColor(k == down || (caps && k.label.equals("⇧")) ? 0xFF4A4860 : 0xFF1E1D29);
+                c.drawRoundRect(k.box, 8 * d, 8 * d, p);
+
+                float hue = pos * 300;
+                if (rgb.equals("wave")) hue = (hue + now / 10f) % 360;
+                if (rgb.equals("one") || rgb.equals("breathe")) hue = 185;
+                int border = Color.HSVToColor(new float[]{hue, 0.85f, 1f});
+                if (rgb.equals("off")) border = 0xFF3A3948;
+                p.setStyle(Paint.Style.STROKE);
+                p.setStrokeWidth(2 * d);
+                p.setColor(border);
+                if (rgb.equals("breathe")) p.setAlpha((int) (165 + 90 * Math.sin(now / 500.0)));
+                c.drawRoundRect(k.box, 8 * d, 8 * d, p);
+
+                String t = k.label.equals("space") ? "␣" : k.label;
+                if (shift && t.length() == 1) t = t.toUpperCase(Locale.ROOT);
+                if (k.label.equals("⇧") && caps) t = "⇪";
+                p.setStyle(Paint.Style.FILL);
+                p.setColor(t.matches("[0-9]+") ? 0xFF00F0FF : textColor);
+                p.setTextAlign(Paint.Align.CENTER);
+                p.setFakeBoldText(true);
+                p.setTextSize(rowH() * (t.length() > 2 ? 0.26f : 0.4f));
+                c.drawText(t, k.box.centerX(), k.box.centerY() - (p.ascent() + p.descent()) / 2, p);
+              }
+
+              float rowH() { return rowDp * d; }
+
+              @Override public boolean onTouchEvent(MotionEvent e) {
+                int action = e.getActionMasked();
+                if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN) {
+                  int i = e.getActionIndex();
+                  handler.removeCallbacks(repeat);
+                  if (e.getY(i) < 44 * d) {
+                    down = null;
+                    pick((int) (e.getX(i) * 3 / getWidth()));
+                  } else {
+                    down = find(e.getX(i), e.getY(i));
+                    if (down != null) {
+                      if (buzz) performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+                      press(down.label);
+                    }
+                  }
+                } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                  handler.removeCallbacks(repeat);
+                  down = null;
+                }
+                invalidate();
+                return true;
+              }
+
+              Key find(float x, float y) {
+                for (List<Key> row : rows)
+                  for (Key k : row)
+                    if (k.label.length() > 0 && k.box.contains(x, y)) return k;
+                return null;
+              }
+
+              void refresh() {
+                hints = suggest(currentWord());
+                invalidate();
+              }
+
+              void pick(int i) {
+                InputConnection ic = getCurrentInputConnection();
+                if (ic == null || i < 0 || i >= hints.size()) return;
+                String typed = currentWord(), w = hints.get(i);
+                if (typed.length() > 0 && Character.isUpperCase(typed.charAt(0)))
+                  w = w.substring(0, 1).toUpperCase(Locale.ROOT) + w.substring(1);
+                if (caps) w = w.toUpperCase(Locale.ROOT);
+                ic.deleteSurroundingText(typed.length(), 0);
+                ic.commitText(w + " ", 1);
+                learn(w);
+              }
+
+              void press(String k) {
+                if (k.equals("⇧")) {
+                  if (caps) { caps = false; shift = false; }
+                  else if (shift) caps = true;
+                  else shift = true;
+                }
+                else if (k.equals("?123") || k.equals("ABC")) { symbols = !symbols; build(); }
+                else if (k.equals("⚙")) {
+                  startActivity(new Intent(Keyboard.this, Settings.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+                } else if (k.equals("⌫")) {
+                  sendDownUpKeyEvents(KeyEvent.KEYCODE_DEL);
+                  handler.postDelayed(repeat, 400);
+                } else if (k.equals("↵")) { learn(currentWord()); sendKeyChar('\n'); }
+                else if (getCurrentInputConnection() != null) {
+                  String out = k.equals("space") ? " " : k;
+                  if (out.equals(" ") || out.equals(".") || out.equals(",")) learn(currentWord());
+                  if (shift) { out = out.toUpperCase(Locale.ROOT); shift = caps; }
+                  getCurrentInputConnection().commitText(out, 1);
+                }
+              }
+            }
+          }
+          EOF
+          mkdir -p app/src/main/java/com/my/rgbkeyboard
+          cat > app/src/main/java/com/my/rgbkeyboard/Settings.java <<'EOF'
+          package com.my.rgbkeyboard;
+
+          import android.app.Activity;
+          import android.content.*;
+          import android.os.Bundle;
+          import android.view.View;
+          import android.view.inputmethod.InputMethodManager;
+          import android.widget.*;
+
+          public class Settings extends Activity {
+            private LinearLayout box;
+            private SharedPreferences prefs;
+
+            @Override protected void onCreate(Bundle state) {
+              super.onCreate(state);
+              prefs = getSharedPreferences("kb", MODE_PRIVATE);
+              box = new LinearLayout(this);
+              box.setOrientation(LinearLayout.VERTICAL);
+              box.setPadding(40, 40, 40, 40);
+
+              button("1. कीबोर्ड चालू करें", v -> startActivity(new Intent(android.provider.Settings.ACTION_INPUT_METHOD_SETTINGS)));
+              button("2. यह कीबोर्ड चुनें", v -> ((InputMethodManager) getSystemService(INPUT_METHOD_SERVICE)).showInputMethodPicker());
+
+              title("नंबर कहाँ");
+              text("num", "ऊपर लाइन", "top");
+              text("num", "साइड में", "side");
+              text("num", "बंद", "off");
+
+              title("अक्षरों का रंग");
+              number("color", "पीला", 0xFFFFE600);
+              number("color", "सफ़ेद", 0xFFFFFFFF);
+              number("color", "गुलाबी", 0xFFFF5CA8);
+              number("color", "हरा", 0xFF4DFF7A);
+
+              title("RGB लाइट");
+              text("rgb", "इंद्रधनुष", "rainbow");
+              text("rgb", "चलती लहर", "wave");
+              text("rgb", "साँस जैसी", "breathe");
+              text("rgb", "एक रंग", "one");
+              text("rgb", "बंद", "off");
+
+              title("दबाने पर वाइब्रेशन");
+              text("buzz", "चालू", "on");
+              text("buzz", "बंद", "off");
+
+              title("साइज़");
+              number("size", "छोटा", 42);
+              number("size", "मीडियम", 50);
+              number("size", "बड़ा", 60);
+
+              title("याद किए हुए शब्द");
+              button("सब मिटाएँ", v -> {
+                getSharedPreferences("words", MODE_PRIVATE).edit().clear().apply();
+                getSharedPreferences("pairs", MODE_PRIVATE).edit().clear().apply();
+                Toast.makeText(this, "मिटा दिए", Toast.LENGTH_SHORT).show();
+              });
+
+              title("यहाँ लिखकर देखें");
+              box.addView(new EditText(this));
+
+              ScrollView scroll = new ScrollView(this);
+              scroll.addView(box);
+              setContentView(scroll);
+            }
+
+            private void title(String s) {
+              TextView t = new TextView(this);
+              t.setText(s);
+              t.setTextSize(18);
+              t.setPadding(0, 32, 0, 8);
+              box.addView(t);
+            }
+
+            private void button(String label, View.OnClickListener action) {
+              Button b = new Button(this);
+              b.setText(label);
+              b.setOnClickListener(action);
+              box.addView(b);
+            }
+
+            private void text(String key, String label, String value) {
+              button(label, v -> { prefs.edit().putString(key, value).apply(); saved(label); });
+            }
+
+            private void number(String key, String label, int value) {
+              button(label, v -> { prefs.edit().putInt(key, value).apply(); saved(label); });
+            }
+
+            private void saved(String label) {
+              Toast.makeText(this, label + " सेव हो गया। कीबोर्ड दोबारा खोलें।", Toast.LENGTH_SHORT).show();
+            }
+          }
+          EOF
+      - name: Signing key
+        run: echo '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' | base64 -d > app/key.p12
+      - name: Build
+        run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: RGB-Keyboard-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
